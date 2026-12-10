@@ -126,6 +126,11 @@ async function init() {
     ALTER TABLE sessions ADD COLUMN IF NOT EXISTS customer_name TEXT;
   `).catch(() => {}); // Kolon zaten varsa sessizce geç
 
+  // Aylık sohbet kotası (0 = limitsiz). Varsayılan 2000 sohbet/ay.
+  await p.query(`
+    ALTER TABLE tenants ADD COLUMN IF NOT EXISTS monthly_chat_limit INTEGER DEFAULT 2000
+  `).catch(() => {});
+
   // Leads tablosunu da burada oluştur — ayrı çağırmayı unutma riski yok
   await p.query(`
     CREATE TABLE IF NOT EXISTS leads (
@@ -187,8 +192,8 @@ async function createTenant(data) {
       shopify_url, shopify_token,
       wc_url, wc_key, wc_secret,
       openai_key, whatsapp,
-      shipping_days, shipping_company, return_days, admin_password
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+      shipping_days, shipping_company, return_days, admin_password, monthly_chat_limit
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, COALESCE($16, 2000))
     ON CONFLICT (tenant_id) DO UPDATE SET
       platform = EXCLUDED.platform,
       store_name = EXCLUDED.store_name,
@@ -203,7 +208,8 @@ async function createTenant(data) {
       shipping_days = EXCLUDED.shipping_days,
       shipping_company = EXCLUDED.shipping_company,
       return_days = EXCLUDED.return_days,
-      admin_password = EXCLUDED.admin_password
+      admin_password = EXCLUDED.admin_password,
+      monthly_chat_limit = COALESCE($16, tenants.monthly_chat_limit)
     RETURNING *
   `, [
     data.tenant_id, data.platform, data.store_name, data.store_language || 'Türkçe',
@@ -211,7 +217,9 @@ async function createTenant(data) {
     data.wc_url || null, data.wc_key || null, data.wc_secret || null,
     data.openai_key || null, data.whatsapp || null,
     data.shipping_days || '3-5', data.shipping_company || 'Yurtiçi Kargo',
-    data.return_days || '14', hashedPassword
+    data.return_days || '14', hashedPassword,
+    (data.monthly_chat_limit !== undefined && data.monthly_chat_limit !== '' && !isNaN(parseInt(data.monthly_chat_limit, 10)))
+      ? Math.max(0, parseInt(data.monthly_chat_limit, 10)) : null
   ]);
   return result.rows[0];
 }
@@ -229,6 +237,16 @@ async function saveMessage(tenantId, sessionId, role, message, store = 'shopify'
       message_count = sessions.message_count + 1,
       updated_at = NOW()
   `, [tenantId, sessionId, store, message]);
+}
+
+// Bu ay (UTC ayı) başlayan sohbet (session) sayısı — kota kontrolü için.
+async function countMonthlySessions(tenantId) {
+  const p = getPool();
+  const r = await p.query(
+    "SELECT COUNT(*) FROM sessions WHERE tenant_id = $1 AND created_at >= date_trunc('month', NOW())",
+    [tenantId]
+  );
+  return parseInt(r.rows[0].count, 10);
 }
 
 async function getStats(tenantId = null) {
@@ -364,7 +382,8 @@ module.exports = {
   saveMessage, getStats, getAllSessions,
   getSessionMessages, updateSessionEmail,
   verifyAdminPassword, getSessionBySessionId, saveLead, getLeads,
-  updateAdminPasswordHash, getActivePoolInfo
+  updateAdminPasswordHash, getActivePoolInfo,
+  countMonthlySessions
 };
 
 // ─── PENDING ORDER EMAIL (DB'de kalıcı) ──────────────────────────────────────

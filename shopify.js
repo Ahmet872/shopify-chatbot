@@ -1,5 +1,10 @@
 const axios = require('axios');
 
+// Katalog boyutu ve OpenAI maliyeti: tum katalog her mesajda prompt'a giriyor.
+// Varsayilan 50 urun; Render'da MAX_PRODUCTS env'i ile degistirilebilir.
+const MAX_PRODUCTS = Math.max(1, parseInt(process.env.MAX_PRODUCTS, 10) || 50);
+const DESC_MAX = 150;
+
 function createClient(tenant) {
   return axios.create({
     baseURL: `https://${tenant.shopify_url}/admin/api/2026-07`, // Guncel stabil surum -- eskisi (2024-01) suresi dolmus, sessizce farkli bir surume dusuyordu
@@ -33,17 +38,18 @@ function parseNextPageInfo(linkHeader) {
 // gömmek yerine arama/RAG tabanlı bir yaklaşım gerekir (ayrı bir konu).
 async function fetchAllProducts(tenant) {
   const client = createClient(tenant);
-  const PER_PAGE = 250;        // Shopify'ın izin verdiği maksimum
+  const PER_PAGE = Math.min(250, MAX_PRODUCTS); // Shopify'ın izin verdiği maksimum 250
   const MAX_PAGES = 20;        // sonsuz döngü riskine karşı mutlak üst sınır
-  const MAX_PRODUCTS = 200;    // pratik üst sınır — prompt boyutunu makul tutar
 
   let products = [];
   let pageInfo = null;
 
   for (let page = 0; page < MAX_PAGES; page++) {
+    // Shopify'da page_info kullanılırken status/fields gibi filtreler tekrar gönderilemez
+    const FIELDS = 'id,title,handle,body_html,variants,options,images';
     const query = pageInfo
-      ? `/products.json?limit=${PER_PAGE}&page_info=${pageInfo}`
-      : `/products.json?limit=${PER_PAGE}`;
+      ? `/products.json?limit=${PER_PAGE}&page_info=${pageInfo}&fields=${FIELDS}`
+      : `/products.json?limit=${PER_PAGE}&status=active&fields=${FIELDS}`;
     const response = await client.get(query);
     products = products.concat(response.data.products);
 
@@ -63,44 +69,44 @@ async function getProducts(tenant) {
   const rawProducts = await fetchAllProducts(tenant);
 
   return rawProducts.map(p => {
-    // Varyantları işle
-    const variants = p.variants.map(v => ({
-      id: v.id,
-      title: v.title,           // "XL / Kırmızı" gibi
-      price: v.price,
-      stock: v.inventory_quantity,
-      sku: v.sku || null
-    }));
+    // Varyantlar (sku yok, "Default Title" gibi anlamsız başlıklar yok)
+    const variants = p.variants.map(v => {
+      const item = { id: v.id, price: v.price, stock: v.inventory_quantity };
+      if (v.title && v.title !== 'Default Title') item.title = v.title;
+      return item;
+    });
 
-    // Benzersiz seçenekleri çıkar (beden, renk vb.)
-    const options = p.options.map(o => ({
-      name: o.name,             // "Beden", "Renk"
-      values: o.values          // ["S", "M", "L", "XL"]
-    }));
+    // Seçenekler (beden, renk vb.); tek varyantlı ürünlerde "Title" seçeneği atlanır
+    const options = p.options
+      .filter(o => !(o.values.length === 1 && o.values[0] === 'Default Title'))
+      .map(o => ({ name: o.name, values: o.values }));
 
-    // Açıklamayı temizle (HTML taglarını sil)
+    // Açıklamayı temizle (HTML taglarını sil) ve kısalt
     const description = p.body_html
-      ? p.body_html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim().substring(0, 500)
+      ? p.body_html.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().substring(0, DESC_MAX)
       : null;
 
-    return {
+    // Görsel URL'sinden ?v=... kısmını at (kısaltır, görsel aynı kalır)
+    const image = p.images?.[0]?.src ? p.images[0].src.split('?')[0] : null;
+
+    const out = {
       id: p.id,
       title: p.title,
-      description: description,
-      price: p.variants[0].price,        // Ana fiyat
+      price: p.variants[0].price,
       stock: p.variants[0].inventory_quantity,
-      image: p.images?.[0]?.src || null,
-      options: options,                   // Beden/renk seçenekleri
-      variants: variants,                 // Tüm varyantlar stok/fiyat ile
-      total_stock: p.variants.reduce((sum, v) => sum + (v.inventory_quantity || 0), 0),
-      url: `https://${tenant.shopify_url}/products/${p.handle}` // Ürün sayfası — "Ürüne Git" butonu için
+      variants,
+      url: `https://${tenant.shopify_url}/products/${p.handle}` // "Ürüne Git" butonu için
     };
+    if (description) out.description = description;
+    if (image) out.image = image;
+    if (options.length) out.options = options;
+    return out;
   });
 }
 
 async function getOrdersByEmail(tenant, email) {
   const client = createClient(tenant);
-  const response = await client.get(`/orders.json?email=${email}&status=any&limit=5`);
+  const response = await client.get(`/orders.json?email=${encodeURIComponent(email)}&status=any&limit=50`);
   return response.data.orders.map(o => ({
     id: o.order_number,
     date: o.created_at.split('T')[0],

@@ -220,6 +220,27 @@ async function extractAndSaveLead(reply, tenantId, sessionId) {
 // pendingOrderEmail artık DB'de tutuluyor (db.setPendingOrderEmail / db.getPendingOrderEmail)
 
 const SESSION_TTL = 30 * 60 * 1000;
+const MAX_MESSAGE_CHARS = 500;          // tek mesaj uzunluk sınırı
+const MAX_USER_MESSAGES_PER_SESSION = 40; // bir sohbetteki en fazla kullanıcı mesajı
+const DEFAULT_MONTHLY_CHAT_LIMIT = 2000;
+const QUOTA_CACHE_TTL = 60 * 1000;
+const quotaCache = {}; // tenantId → { count, at }
+const quotaAlerted = {}; // 'tenantId:YYYY-MM' → true (ayda bir alert)
+
+async function getMonthlySessionCount(tenantId) {
+  const c = quotaCache[tenantId];
+  if (c && Date.now() - c.at < QUOTA_CACHE_TTL) return c.count;
+  const count = await db.countMonthlySessions(tenantId);
+  quotaCache[tenantId] = { count, at: Date.now() };
+  return count;
+}
+
+function limitReply(tenant) {
+  const wa = tenant.whatsapp
+    ? `\n\nDilerseniz bize WhatsApp'tan ulaşabilirsiniz: https://wa.me/${String(tenant.whatsapp).replace(/\D/g, '')}`
+    : '';
+  return `Şu an size sohbet üzerinden yardımcı olamıyorum.${wa}`;
+}
 const MAX_HISTORY = 20; // Sistem prompt hariç tutulacak max mesaj sayısı
 const sessionTimers = {};
 
@@ -237,6 +258,7 @@ function resetSessionTimer(sessionId) {
     delete conversations[sessionId];
     await db.setPendingOrderEmail(sessionId, false).catch(() => {});
     delete sessionTimers[sessionId];
+    delete orderAttempts[sessionId];
   }, SESSION_TTL);
 }
 
@@ -244,6 +266,30 @@ function extractEmail(text) {
   const match = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
   return match ? match[0] : null;
 }
+
+// ─── SİPARİŞ DOĞRULAMA (sipariş no + e-posta) ────────────────────────────────
+// Sipariş bilgisi sadece e-posta VE sipariş numarası birlikte eşleşirse verilir.
+function extractOrderNumber(text) {
+  const withoutEmail = text.replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, ' ');
+  const m = withoutEmail.match(/(?:^|[^\d])#?(\d{3,10})(?!\d)/);
+  return m ? m[1] : null;
+}
+
+// Önce mevcut mesaja, bulunamazsa son kullanıcı mesajlarına bak (müşteri iki bilgiyi ayrı mesajlarda verebilir).
+function collectOrderCreds(message, msgs) {
+  const recentUser = msgs.filter(m => m.role === 'user').slice(-6).map(m => m.content).reverse();
+  const sources = [message, ...recentUser];
+  let email = null, orderNo = null;
+  for (const t of sources) {
+    if (!email) email = extractEmail(t);
+    if (!orderNo) orderNo = extractOrderNumber(t);
+    if (email && orderNo) break;
+  }
+  return { email, orderNo };
+}
+
+const orderAttempts = {}; // sessionId → başarısız deneme sayısı (RAM)
+const MAX_ORDER_ATTEMPTS = 5;
 
 function isOrderQuery(text) {
   const keywords = ['sipariş', 'kargo', 'takip', 'nerede', 'gelmedi', 'ne zaman gelecek'];
@@ -406,6 +452,11 @@ app.get('/admin/new-tenant', (req, res) => {
   <div class="form-group">
     <label>İade Süresi (gün)</label>
     <input name="return_days" placeholder="14" value="14">
+  </div>
+
+  <div class="form-group">
+    <label>Aylık Sohbet Limiti (0 = limitsiz, boş = 2000 / mevcut değer)</label>
+    <input name="monthly_chat_limit" placeholder="2000" value="2000">
   </div>
 
   <div class="section-title">Shopify (Shopify ise doldur)</div>
@@ -692,6 +743,12 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
   if (!message || !sessionId || !tenant_id) {
     return res.status(400).json({ error: 'message, sessionId ve tenant_id zorunludur.' });
   }
+  if (typeof message !== 'string' || typeof sessionId !== 'string' || typeof tenant_id !== 'string') {
+    return res.status(400).json({ error: 'Geçersiz istek.' });
+  }
+  if (message.length > MAX_MESSAGE_CHARS) {
+    return res.status(400).json({ error: `Mesajınız çok uzun (en fazla ${MAX_MESSAGE_CHARS} karakter).` });
+  }
 
   let tenant;
   try {
@@ -708,6 +765,23 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
     resetSessionTimer(sessionId);
 
     if (!conversations[sessionId]) {
+      // ─── AYLIK KOTA: sadece YENİ sohbet açılırken kontrol edilir ─────────
+      const existingSession = await db.getSessionBySessionId(sessionId).catch(() => null);
+      if (!existingSession) {
+        const limit = tenant.monthly_chat_limit == null ? DEFAULT_MONTHLY_CHAT_LIMIT : tenant.monthly_chat_limit;
+        if (limit > 0) {
+          const used = await getMonthlySessionCount(tenant_id);
+          if (used >= limit) {
+            const alertKey = tenant_id + ':' + new Date().toISOString().slice(0, 7);
+            if (!quotaAlerted[alertKey]) {
+              quotaAlerted[alertKey] = true;
+              sendAlert(tenant_id, 'Aylık sohbet kotası doldu', `${used}/${limit}`);
+            }
+            return res.json({ reply: limitReply(tenant) });
+          }
+          quotaCache[tenant_id].count = used + 1; // yeni sohbeti hemen say
+        }
+      }
       const products = await getProducts(tenant);
       const systemContent = buildSystemPrompt(products, tenant);
 
@@ -736,22 +810,42 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
 
     const msgs = conversations[sessionId].messages;
 
+    // Tek sohbette çok uzun konuşmayı sınırla (maliyet koruması)
+    if (msgs.filter(m => m.role === 'user').length >= MAX_USER_MESSAGES_PER_SESSION) {
+      return res.json({ reply: limitReply(tenant) });
+    }
+
+    // Kısa yardımcı: sabit cevabı GPT'ye gitmeden kaydedip döner
+    const staticReply = async (text) => {
+      msgs.push({ role: 'user', content: message });
+      msgs.push({ role: 'assistant', content: text });
+      await db.saveMessage(tenant_id, sessionId, 'user', message, tenant.platform);
+      await db.saveMessage(tenant_id, sessionId, 'assistant', text, tenant.platform);
+      return res.json({ reply: text });
+    };
+
     if (await db.getPendingOrderEmail(sessionId)) {
-      const email = extractEmail(message);
-      if (email) {
+      const { email, orderNo } = collectOrderCreds(message, msgs);
+
+      if (email && orderNo) {
+        const allOrders = await getOrders(tenant, email);
+        // SADECE e-postaya ait VE numarası eşleşen sipariş döner
+        const orders = allOrders.filter(o => String(o.id).replace(/^#/, '') === orderNo);
+
+        if (orders.length === 0) {
+          orderAttempts[sessionId] = (orderAttempts[sessionId] || 0) + 1;
+          if (orderAttempts[sessionId] >= MAX_ORDER_ATTEMPTS) {
+            await db.setPendingOrderEmail(sessionId, false);
+            delete orderAttempts[sessionId];
+            return staticReply(`Bilgileri eşleştiremedim. ${limitReply(tenant).replace('Şu an size sohbet üzerinden yardımcı olamıyorum.', 'Sipariş konusunda size ekibimiz yardımcı olsun.')}`);
+          }
+          // Hangisinin yanlış olduğunu söyleme (sipariş numarası tahminini zorlaştırır)
+          return staticReply('Bu e-posta adresi ve sipariş numarasıyla eşleşen bir sipariş bulamadım. 🔍\n\nSipariş numarasını (örn. 1234) ve siparişte kullandığınız e-posta adresini kontrol edip tekrar yazar mısınız?');
+        }
+
+        delete orderAttempts[sessionId];
         await db.setPendingOrderEmail(sessionId, false);
         await db.updateSessionEmail(sessionId, email);
-        const orders = await getOrders(tenant, email);
-
-        // Sipariş bulunamadıysa GPT'ye sormadan direkt cevap dön.
-        // GPT'ye bırakırsak bağlamdan hallüsinasyon üretebilir.
-        if (orders.length === 0) {
-          const reply = `**${email}** adresine ait herhangi bir sipariş bulunamadı. 🔍\n\nEmail adresini doğru yazdığınızdan emin misiniz? Farklı bir adresle tekrar deneyebilirsiniz.`;
-          msgs.push({ role: 'assistant', content: reply });
-          await db.saveMessage(tenant_id, sessionId, 'user', message, tenant.platform);
-          await db.saveMessage(tenant_id, sessionId, 'assistant', reply, tenant.platform);
-          return res.json({ reply });
-        }
 
         const orderText = orders.map(o => {
             const trackingLink = o.tracking && o.tracking !== 'Henüz yok'
@@ -760,7 +854,7 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
             return `Sipariş #${o.id} | Tarih: ${o.date} | Durum: ${o.fulfillment || o.status || 'Hazırlanıyor'} | Takip No: ${o.tracking} | Toplam: ${o.total} | Ürünler: ${o.items.join(', ')}${trackingLink}`;
           }).join('\n\n');
 
-        msgs.push({ role: 'user', content: `Email: ${email}` });
+        msgs.push({ role: 'user', content: `Email: ${email} | Sipariş No: ${orderNo}` });
         // Kesin talimat: sadece aşağıdaki veriyi kullan, asla tahmin etme veya uydurma.
         msgs.push({ role: 'system', content: `GERÇEK SİPARİŞ VERİSİ (SADECE BUNU KULLAN, ASLA TAHMIN ETME):\n${orderText}` });
         msgs.push({ role: 'user', content: 'Yukarıdaki gerçek sipariş verilerini müşteriye insanca anlat. Veri dışında HİÇBİR şey ekleme.' });
@@ -774,6 +868,15 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
 
         return res.json({ reply });
       }
+
+      // Biri eksik: GPT'ye sormadan eksik olanı iste
+      if (email && !orderNo) {
+        return staticReply('Teşekkürler! Güvenlik için sipariş numaranızı da yazar mısınız? (örn. 1234)');
+      }
+      if (orderNo && !email) {
+        return staticReply('Teşekkürler! Sipariş verirken kullandığınız e-posta adresini de yazar mısınız?');
+      }
+      // İkisi de yok: normal akışa düş, bot istemeye devam eder
     } else if (isOrderQuery(message)) {
       await db.setPendingOrderEmail(sessionId, true);
     }

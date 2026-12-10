@@ -1,6 +1,9 @@
 const axios = require('axios');
 const https = require('https');
 
+const MAX_PRODUCTS = Math.max(1, parseInt(process.env.MAX_PRODUCTS, 10) || 50);
+const DESC_MAX = 150;
+
 // GUVENLIK: SSL dogrulamasi artik her zaman kapali degil. Sadece yerel/dev
 // ortamlar (deneme.local, localhost, 127.0.0.1, .test) icin self-signed
 // sertifika kabul ediliyor -- gercek musteri magazalari (canli WooCommerce
@@ -45,9 +48,8 @@ async function runInBatches(items, batchSize, asyncFn) {
 // gibi tüm katalog LLM system promptuna JSON olarak gömüldüğü için burada da
 // aynı MAX_PRODUCTS üst sınırını uyguluyoruz — bkz. shopify.js'deki not.
 async function fetchAllProducts(client) {
-  const PER_PAGE = 100;      // WooCommerce'in izin verdiği maksimum
+  const PER_PAGE = Math.min(100, MAX_PRODUCTS); // WooCommerce'in izin verdiği maksimum 100
   const MAX_PAGES = 20;      // sonsuz döngü riskine karşı mutlak üst sınır
-  const MAX_PRODUCTS = 200;  // pratik üst sınır — prompt boyutunu makul tutar
 
   let products = [];
   for (let page = 1; page <= MAX_PAGES; page++) {
@@ -76,13 +78,13 @@ async function getProducts(tenant) {
   const products = await runInBatches(rawProducts, 3, async (p) => {
     // Açıklamayı temizle (HTML taglari)
     const description = p.description
-      ? p.description.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim().substring(0, 500)
+      ? p.description.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().substring(0, DESC_MAX)
       : (p.short_description
-          ? p.short_description.replace(/<[^>]*>/g, '').trim().substring(0, 300)
+          ? p.short_description.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().substring(0, DESC_MAX)
           : null);
 
     // Görsel — WC images array'inin ilk elemanı
-    const image = p.images?.[0]?.src || null;
+    const image = p.images?.[0]?.src ? p.images[0].src.split('?')[0] : null;
 
     // Basit ürün (varyasyonsuz)
     if (p.type === 'simple') {
@@ -105,13 +107,12 @@ async function getProducts(tenant) {
     let variants = [];
     let options = [];
     try {
-      const varRes = await client.get(`/products/${p.id}/variations?per_page=50`);
+      const varRes = await client.get(`/products/${p.id}/variations?per_page=30`);
       variants = varRes.data.map(v => ({
         id: v.id,
         title: v.attributes.map(a => a.option).join(' / '),  // "XL / Kirmizi"
         price: v.price || v.regular_price,
-        stock: v.stock_quantity ?? (v.in_stock ? 99 : 0),
-        sku: v.sku || null
+        stock: v.stock_quantity ?? (v.in_stock ? 99 : 0)
       }));
 
       // Benzersiz seçenek gruplarini çikar (Beden, Renk vb.)
@@ -154,7 +155,7 @@ async function getProducts(tenant) {
 
 async function getOrdersByEmail(tenant, email) {
   const client = createClient(tenant);
-  const response = await client.get(`/orders?search=${email}&per_page=5`);
+  const response = await client.get(`/orders?search=${encodeURIComponent(email)}&per_page=50`);
   return response.data.map(o => ({
     id: o.number,
     date: o.date_created?.split('T')[0],

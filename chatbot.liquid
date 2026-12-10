@@ -77,7 +77,8 @@
     transition:opacity 0.2s ease, transform 0.2s ease;
   }
   #chat-toggle-close-icon{display:none;color:var(--paper)}
-  #chat-toggle.is-open{border-radius:50%}
+  /* Pencere açıkken büyük açma/kapama düğmesi gizlenir; kapatmak için başlıktaki × kullanılır. */
+  #chat-toggle.is-open{display:none}
   #chat-toggle.is-open #chat-toggle-mark{display:none}
   #chat-toggle.is-open #chat-toggle-close-icon{display:block}
   #chat-badge{
@@ -296,10 +297,84 @@ const SESSION_ID = sessionStorage.getItem('moda_chatbot_session_id') || (() => {
   sessionStorage.setItem('moda_chatbot_session_id', id);
   return id;
 })();
-// DÜZELTİLDİ: eski/unutulmuş "curd" servisi yerine doğru çalışan "142h" servisine bağlandı.
-const BACKEND_URL = 'https://shopify-chatbot-142h.onrender.com/api/chat';
+// Müşteri başına değiştirilecek iki satır: BACKEND_URL (Render servis adresi) ve TENANT_ID
+// (/admin/new-tenant formundaki Tenant ID ile birebir aynı olmalı).
+const BACKEND_URL = 'https://shopify-chatbot-lc2f.onrender.com/api/chat';
 const TENANT_ID = 'novawear';
 const CUSTOMER_NAME = {{ customer.first_name | json }} || null;
+
+// ── HTML TEMİZLEYİCİ (sanitize) ── başlangıç ─────────────────────────
+// Bot cevapları HTML içerir (ürün kartları, WhatsApp butonları). Ekrana basmadan önce
+// yalnızca izin verilen etiket ve özelliklerden geçirilir; script, olay özellikleri
+// (onerror vb.) ve tehlikeli linkler atılır.
+const SAN_TAGS = new Set(['DIV','SPAN','P','BR','STRONG','B','EM','I','U','UL','OL','LI','A','IMG','BUTTON','H3','H4','SMALL','SUP','SUB']);
+const SAN_DROP = new Set(['SCRIPT','STYLE','IFRAME','OBJECT','EMBED','LINK','META','BASE','FORM','INPUT','TEXTAREA','SELECT','SVG','MATH','NOSCRIPT','TEMPLATE']);
+const SAN_ATTRS = {
+  A: ['href', 'title', 'target'],
+  IMG: ['src', 'alt', 'width', 'height'],
+  BUTTON: ['type', 'title']
+};
+const SAN_CART_RE = /^\s*addToCart\(\s*(\d{1,20})\s*\)\s*;?\s*$/;
+
+function sanSafeUrl(value, allowed) {
+  const v = String(value).replace(/[\u0000-\u001f\u007f\s]+/g, '');
+  const m = v.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+  if (!m) return v.startsWith('//') ? false : true;
+  return allowed.includes(m[1].toLowerCase());
+}
+
+function sanSafeStyle(value) {
+  return !/url\(|expression|javascript:|@import|behavior|position\s*:\s*(fixed|absolute)|[<>]/i.test(value);
+}
+
+function sanitizeNode(node, out) {
+  node.childNodes.forEach(child => {
+    if (child.nodeType === 3) {
+      out.appendChild(document.createTextNode(child.nodeValue));
+      return;
+    }
+    if (child.nodeType !== 1) return;
+    const tag = child.tagName;
+    if (SAN_DROP.has(tag)) return;
+    if (!SAN_TAGS.has(tag)) {
+      sanitizeNode(child, out);
+      return;
+    }
+    const el = document.createElement(tag.toLowerCase());
+    const allowed = SAN_ATTRS[tag] || [];
+    for (const attr of Array.from(child.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value;
+      if (name === 'style') {
+        if (sanSafeStyle(val)) el.setAttribute('style', val);
+      } else if (name === 'onclick' && tag === 'BUTTON') {
+        const m = val.match(SAN_CART_RE);
+        if (m) el.setAttribute('data-variant-id', m[1]);
+      } else if (allowed.includes(name)) {
+        if (name === 'href' && !sanSafeUrl(val, ['http', 'https', 'mailto', 'tel'])) continue;
+        if (name === 'src' && !sanSafeUrl(val, ['http', 'https'])) continue;
+        if (name === 'target') { el.setAttribute('target', '_blank'); continue; }
+        el.setAttribute(name, val);
+      }
+    }
+    if (tag === 'A') el.setAttribute('rel', 'noopener noreferrer');
+    sanitizeNode(child, el);
+    out.appendChild(el);
+  });
+}
+
+function sanitizeToFragment(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = String(html == null ? '' : html);
+  const frag = document.createDocumentFragment();
+  sanitizeNode(tpl.content, frag);
+  return frag;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+// ── HTML TEMİZLEYİCİ (sanitize) ── bitiş ─────────────────────────────
 
 let isOpen = false;
 let proactiveTimer = null;
@@ -352,7 +427,7 @@ async function loadHistoryThenGreet() {
 function showFreshGreeting() {
   setTimeout(() => {
     const greeting = CUSTOMER_NAME
-      ? 'Merhaba <strong>' + CUSTOMER_NAME + '</strong> — hoş geldiniz. Size nasıl yardımcı olabilirim?'
+      ? 'Merhaba <strong>' + escapeHtml(CUSTOMER_NAME) + '</strong> — hoş geldiniz. Size nasıl yardımcı olabilirim?'
       : 'Merhaba, hoş geldiniz. Ne arıyordunuz?';
     addMessage(greeting, 'bot');
     setTimeout(() => {
@@ -383,7 +458,11 @@ function addMessage(text, role) {
   const col = document.createElement('div');
   const msgEl = document.createElement('div');
   msgEl.className = 'msg ' + role;
-  msgEl.innerHTML = text;
+  if (role === 'bot') {
+    msgEl.appendChild(sanitizeToFragment(text));
+  } else {
+    msgEl.textContent = text;
+  }
   col.appendChild(msgEl);
   const timeEl = document.createElement('div');
   timeEl.className = 'msg-time';
@@ -416,7 +495,13 @@ function removeTyping() {
   if (el) el.remove();
 }
 
-// Ürün kartlarındaki "Sepete Ekle" butonu bunu çağırır (inline onclick).
+// Ürün kartlarındaki "Sepete Ekle" butonu: temizleyici, inline onclick="addToCart(ID)"
+// ifadesini data-variant-id özelliğine çevirir; tıklamayı burada yakalıyoruz.
+document.getElementById('chat-messages').addEventListener('click', e => {
+  const btn = e.target.closest && e.target.closest('[data-variant-id]');
+  if (btn) addToCart(Number(btn.getAttribute('data-variant-id')));
+});
+
 // Shopify'ın kendi AJAX Cart API'sini kullanır — sayfa aynı domainde
 // çalıştığı için ekstra kimlik doğrulama/CORS gerekmez.
 async function addToCart(variantId) {
