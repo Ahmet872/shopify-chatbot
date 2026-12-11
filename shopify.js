@@ -5,7 +5,21 @@ const axios = require('axios');
 const MAX_PRODUCTS = Math.max(1, parseInt(process.env.MAX_PRODUCTS, 10) || 50);
 const DESC_MAX = 150;
 
+// Token yoksa (yeni Shopify mağazaları artık shpat_ token veremiyor) herkese açık
+// vitrin API'sine (/products.json) düşeriz. Bu modda sipariş sorgulama YOK ve
+// stok adedi bilinmez (sadece stokta var/yok).
+function hasToken(tenant) {
+  return !!tenant.shopify_token;
+}
+
 function createClient(tenant) {
+  if (!hasToken(tenant)) {
+    return axios.create({
+      baseURL: `https://${tenant.shopify_url}`,
+      headers: { 'Accept': 'application/json' },
+      timeout: 15000
+    });
+  }
   return axios.create({
     baseURL: `https://${tenant.shopify_url}/admin/api/2026-07`, // Guncel stabil surum -- eskisi (2024-01) suresi dolmus, sessizce farkli bir surume dusuyordu
     headers: {
@@ -36,7 +50,22 @@ function parseNextPageInfo(linkHeader) {
 // hem OpenAI maliyeti hem de context limiti sorun olur. 200 ürün çoğu KOBİ
 // mağazası için yeterli; daha büyük kataloglar için ürünleri LLM'e tamamen
 // gömmek yerine arama/RAG tabanlı bir yaklaşım gerekir (ayrı bir konu).
+async function fetchPublicProducts(tenant) {
+  const client = createClient(tenant);
+  const PER_PAGE = Math.min(250, MAX_PRODUCTS);
+  let products = [];
+  for (let page = 1; page <= 20; page++) {
+    const response = await client.get(`/products.json?limit=${PER_PAGE}&page=${page}`);
+    const batch = response.data.products || [];
+    products = products.concat(batch);
+    if (products.length >= MAX_PRODUCTS) return products.slice(0, MAX_PRODUCTS);
+    if (batch.length < PER_PAGE) break;
+  }
+  return products;
+}
+
 async function fetchAllProducts(tenant) {
+  if (!hasToken(tenant)) return fetchPublicProducts(tenant);
   const client = createClient(tenant);
   const PER_PAGE = Math.min(250, MAX_PRODUCTS); // Shopify'ın izin verdiği maksimum 250
   const MAX_PAGES = 20;        // sonsuz döngü riskine karşı mutlak üst sınır
@@ -65,13 +94,28 @@ async function fetchAllProducts(tenant) {
   return products;
 }
 
+// Stok: adet SADECE Shopify stok takibi açıksa ve satış durdurma politikası varsa güvenilir.
+//  - Herkese açık modda (token yok) sadece v.available (true/false) bilinir.
+//  - Takip kapalıysa (inventory_management null) adet anlamsız (0 gelebilir): stok alanı verilmez → bot "Stokta" der.
+//  - Takip açık + 'continue' politikası: stok bitse de satılır → alan verilmez (0 diyip yanlış "yok" dememek için).
+function variantStock(v) {
+  if (v.inventory_quantity === undefined) {           // herkese açık mod
+    return v.available === false ? 0 : undefined;
+  }
+  if (!v.inventory_management) return undefined;      // takip kapalı
+  if (v.inventory_quantity <= 0 && v.inventory_policy === 'continue') return undefined;
+  return v.inventory_quantity;
+}
+
 async function getProducts(tenant) {
   const rawProducts = await fetchAllProducts(tenant);
 
   return rawProducts.map(p => {
     // Varyantlar (sku yok, "Default Title" gibi anlamsız başlıklar yok)
     const variants = p.variants.map(v => {
-      const item = { id: v.id, price: v.price, stock: v.inventory_quantity };
+      const item = { id: v.id, price: v.price };
+      const st = variantStock(v);
+      if (st !== undefined) item.stock = st;
       if (v.title && v.title !== 'Default Title') item.title = v.title;
       return item;
     });
@@ -93,10 +137,11 @@ async function getProducts(tenant) {
       id: p.id,
       title: p.title,
       price: p.variants[0].price,
-      stock: p.variants[0].inventory_quantity,
       variants,
       url: `https://${tenant.shopify_url}/products/${p.handle}` // "Ürüne Git" butonu için
     };
+    const firstStock = variantStock(p.variants[0]);
+    if (firstStock !== undefined) out.stock = firstStock;
     if (description) out.description = description;
     if (image) out.image = image;
     if (options.length) out.options = options;
@@ -105,6 +150,7 @@ async function getProducts(tenant) {
 }
 
 async function getOrdersByEmail(tenant, email) {
+  if (!hasToken(tenant)) return []; // token'sız modda sipariş sorgulanamaz
   const client = createClient(tenant);
   const response = await client.get(`/orders.json?email=${encodeURIComponent(email)}&status=any&limit=50`);
   return response.data.orders.map(o => ({

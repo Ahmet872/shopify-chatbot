@@ -301,6 +301,12 @@ async function getProducts(tenant) {
   return getProductsCached(tenant);
 }
 
+// Token'sız Shopify mağazalarında sipariş sorgulanamaz (bkz. shopify.js hasToken)
+function canLookupOrders(tenant) {
+  if (tenant.platform === 'woocommerce') return !!(tenant.wc_key && tenant.wc_secret);
+  return !!tenant.shopify_token;
+}
+
 async function getOrders(tenant, email) {
   if (tenant.platform === 'woocommerce') return await woocommerce.getOrdersByEmail(tenant, email);
   return await shopify.getOrdersByEmail(tenant, email);
@@ -437,7 +443,7 @@ app.get('/admin/new-tenant', (req, res) => {
   </div>
   <div class="form-group">
     <label>Admin Şifresi</label>
-    <input name="admin_password" placeholder="güçlü bir şifre">
+    <input name="admin_password" placeholder="en az 6 karakter (yeni müşteri için zorunlu)" minlength="6">
   </div>
 
   <div class="section-title">Kargo & İade</div>
@@ -454,6 +460,10 @@ app.get('/admin/new-tenant', (req, res) => {
     <input name="return_days" placeholder="14" value="14">
   </div>
 
+  <div class="form-group">
+    <label>Para Birimi (fiyatlarda yazılır)</label>
+    <input name="currency" placeholder="TL" value="TL">
+  </div>
   <div class="form-group">
     <label>Aylık Sohbet Limiti (0 = limitsiz, boş = 2000 / mevcut değer)</label>
     <input name="monthly_chat_limit" placeholder="2000" value="2000">
@@ -500,7 +510,10 @@ app.post('/admin/new-tenant', express.urlencoded({ extended: true }), async (req
   }
 
   try {
-    await db.createTenant(req.body);
+    const t = await db.createTenant(req.body);
+    // Ayarlar değişti: eski tenant/ürün önbelleği yeni bilgiyi 2-5 dk geciktirmesin
+    await invalidateTenantCache(t.tenant_id);
+    await invalidateProductCache(t.tenant_id);
     res.redirect('/admin');
   } catch (err) {
     res.status(500).send(`Hata: ${err.message}`);
@@ -877,7 +890,7 @@ app.post('/api/chat', chatLimiter, async (req, res) => {
         return staticReply('Teşekkürler! Sipariş verirken kullandığınız e-posta adresini de yazar mısınız?');
       }
       // İkisi de yok: normal akışa düş, bot istemeye devam eder
-    } else if (isOrderQuery(message)) {
+    } else if (isOrderQuery(message) && canLookupOrders(tenant)) {
       await db.setPendingOrderEmail(sessionId, true);
     }
 

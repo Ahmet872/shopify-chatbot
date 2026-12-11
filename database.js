@@ -52,23 +52,6 @@ async function withRetry(fn, retries = 1) {
   }
 }
 
-// ─── GEÇİCİ DEBUG ─────────────────────────────────────────────────────────
-// pool zaten oluşturulmuşsa hangi host'a bağlı olduğunu (gerçek, canlı
-// bağlantı bilgisini) döndürür. env değişkeninden değil, doğrudan pg'nin
-// kendi options nesnesinden okur — böylece "pool eski değeri mi tutuyor"
-// sorusuna kesin cevap veririz.
-function getActivePoolInfo() {
-  if (!pool) return { exists: false };
-  const opts = pool.options || {};
-  return {
-    exists: true,
-    host: opts.host || '(connectionString üzerinden, host ayrıştırılmadı)',
-    connectionString: opts.connectionString
-      ? opts.connectionString.replace(/:\/\/[^@]+@/, '://***:***@')
-      : null
-  };
-}
-
 async function init() {
   const p = getPool();
 
@@ -130,6 +113,10 @@ async function init() {
   await p.query(`
     ALTER TABLE tenants ADD COLUMN IF NOT EXISTS monthly_chat_limit INTEGER DEFAULT 2000
   `).catch(() => {});
+  // Para birimi (fiyatlar bu birimle yazılır). Varsayılan TL.
+  await p.query(`
+    ALTER TABLE tenants ADD COLUMN IF NOT EXISTS currency TEXT DEFAULT 'TL'
+  `).catch(() => {});
 
   // Leads tablosunu da burada oluştur — ayrı çağırmayı unutma riski yok
   await p.query(`
@@ -182,34 +169,47 @@ async function getAllTenants() {
 
 async function createTenant(data) {
   const p = getPool();
-  // Şifreyi hashle — plain text asla veritabanına yazılmaz
-  const rawPassword = data.admin_password || '1234';
-  const hashedPassword = await bcrypt.hash(rawPassword, 10);
 
+  // Mevcut tenant mı? Yeni tenant için şifre ZORUNLU (varsayılan '1234' kaldırıldı).
+  const existing = await p.query('SELECT id FROM tenants WHERE tenant_id = $1', [data.tenant_id]);
+  const isNew = existing.rows.length === 0;
+  const rawPassword = (data.admin_password || '').trim();
+  if (isNew && rawPassword.length < 6) {
+    throw new Error('Admin şifresi zorunlu ve en az 6 karakter olmalı.');
+  }
+  // Şifreyi hashle — plain text asla veritabanına yazılmaz. Mevcut tenant'ta boşsa eski şifre korunur.
+  const hashedPassword = rawPassword ? await bcrypt.hash(rawPassword, 10) : null;
+
+  const limitRaw = parseInt(data.monthly_chat_limit, 10);
+  const monthlyLimit = isNaN(limitRaw) ? null : Math.max(0, limitRaw);
+  const currency = (data.currency || '').trim().substring(0, 8) || null;
+
+  // Güncellemede BOŞ bırakılan alanlar mevcut değeri silmez (COALESCE ile korunur).
   const result = await p.query(`
     INSERT INTO tenants (
       tenant_id, platform, store_name, store_language,
       shopify_url, shopify_token,
       wc_url, wc_key, wc_secret,
       openai_key, whatsapp,
-      shipping_days, shipping_company, return_days, admin_password, monthly_chat_limit
-    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, COALESCE($16, 2000))
+      shipping_days, shipping_company, return_days, admin_password, monthly_chat_limit, currency
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, COALESCE($16, 2000), COALESCE($17, 'TL'))
     ON CONFLICT (tenant_id) DO UPDATE SET
       platform = EXCLUDED.platform,
       store_name = EXCLUDED.store_name,
       store_language = EXCLUDED.store_language,
-      shopify_url = EXCLUDED.shopify_url,
-      shopify_token = EXCLUDED.shopify_token,
-      wc_url = EXCLUDED.wc_url,
-      wc_key = EXCLUDED.wc_key,
-      wc_secret = EXCLUDED.wc_secret,
-      openai_key = EXCLUDED.openai_key,
-      whatsapp = EXCLUDED.whatsapp,
+      shopify_url = COALESCE(EXCLUDED.shopify_url, tenants.shopify_url),
+      shopify_token = COALESCE(EXCLUDED.shopify_token, tenants.shopify_token),
+      wc_url = COALESCE(EXCLUDED.wc_url, tenants.wc_url),
+      wc_key = COALESCE(EXCLUDED.wc_key, tenants.wc_key),
+      wc_secret = COALESCE(EXCLUDED.wc_secret, tenants.wc_secret),
+      openai_key = COALESCE(EXCLUDED.openai_key, tenants.openai_key),
+      whatsapp = COALESCE(EXCLUDED.whatsapp, tenants.whatsapp),
       shipping_days = EXCLUDED.shipping_days,
       shipping_company = EXCLUDED.shipping_company,
       return_days = EXCLUDED.return_days,
-      admin_password = EXCLUDED.admin_password,
-      monthly_chat_limit = COALESCE($16, tenants.monthly_chat_limit)
+      admin_password = COALESCE(EXCLUDED.admin_password, tenants.admin_password),
+      monthly_chat_limit = COALESCE($16, tenants.monthly_chat_limit),
+      currency = COALESCE($17, tenants.currency)
     RETURNING *
   `, [
     data.tenant_id, data.platform, data.store_name, data.store_language || 'Türkçe',
@@ -217,9 +217,7 @@ async function createTenant(data) {
     data.wc_url || null, data.wc_key || null, data.wc_secret || null,
     data.openai_key || null, data.whatsapp || null,
     data.shipping_days || '3-5', data.shipping_company || 'Yurtiçi Kargo',
-    data.return_days || '14', hashedPassword,
-    (data.monthly_chat_limit !== undefined && data.monthly_chat_limit !== '' && !isNaN(parseInt(data.monthly_chat_limit, 10)))
-      ? Math.max(0, parseInt(data.monthly_chat_limit, 10)) : null
+    data.return_days || '14', hashedPassword, monthlyLimit, currency
   ]);
   return result.rows[0];
 }
@@ -382,7 +380,7 @@ module.exports = {
   saveMessage, getStats, getAllSessions,
   getSessionMessages, updateSessionEmail,
   verifyAdminPassword, getSessionBySessionId, saveLead, getLeads,
-  updateAdminPasswordHash, getActivePoolInfo,
+  updateAdminPasswordHash,
   countMonthlySessions
 };
 

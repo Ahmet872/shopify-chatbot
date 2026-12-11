@@ -19,6 +19,13 @@ function isLocalDevUrl(url) {
   }
 }
 
+// Stok: adet takip ediliyorsa adet; takip yoksa stokta ise undefined (bot "Stokta" der), değilse 0.
+// NOT: v3 API'de eski 'in_stock' alanı yok, 'stock_status' kullanılır.
+function wcStock(item) {
+  if (item.stock_quantity != null) return item.stock_quantity;
+  return item.stock_status === 'outofstock' ? 0 : undefined;
+}
+
 function createClient(tenant) {
   const isDev = isLocalDevUrl(tenant.wc_url);
   return axios.create({
@@ -93,11 +100,10 @@ async function getProducts(tenant) {
         title: p.name,
         description,
         price: p.price || p.regular_price,
-        stock: p.stock_quantity ?? (p.in_stock ? 99 : 0),
+        stock: wcStock(p),
         image,
         options: [],
         variants: [],
-        total_stock: p.stock_quantity ?? (p.in_stock ? 99 : 0),
         category: p.categories?.[0]?.name || '',
         url: p.permalink || null // Ürün sayfası — "Ürüne Git" butonu için
       };
@@ -112,7 +118,7 @@ async function getProducts(tenant) {
         id: v.id,
         title: v.attributes.map(a => a.option).join(' / '),  // "XL / Kirmizi"
         price: v.price || v.regular_price,
-        stock: v.stock_quantity ?? (v.in_stock ? 99 : 0)
+        stock: wcStock(v)
       }));
 
       // Benzersiz seçenek gruplarini çikar (Beden, Renk vb.)
@@ -131,20 +137,15 @@ async function getProducts(tenant) {
       // Varyasyon çekme basarisiz — boş birak, ürün yine gösterilir
     }
 
-    const total_stock = variants.length
-      ? variants.reduce((sum, v) => sum + (Number(v.stock) || 0), 0)
-      : (p.stock_quantity ?? (p.in_stock ? 99 : 0));
-
     return {
       id: p.id,
       title: p.name,
       description,
       price: p.price || p.regular_price,
-      stock: p.stock_quantity ?? (p.in_stock ? 99 : 0),
+      stock: wcStock(p),
       image,
       options,
       variants,
-      total_stock,
       category: p.categories?.[0]?.name || '',
       url: p.permalink || null // Ürün sayfası — "Ürüne Git" butonu için
     };

@@ -1,5 +1,13 @@
 function buildSystemPrompt(products, tenant) {
   const productList = JSON.stringify(products);
+  const currency = tenant.currency || 'TL';
+  const canOrders = tenant.platform === 'woocommerce'
+    ? !!(tenant.wc_key && tenant.wc_secret)
+    : !!tenant.shopify_token;
+  const waLink = tenant.whatsapp ? `https://wa.me/${String(tenant.whatsapp).replace(/\D/g, '')}` : '';
+  const orderSection = canOrders
+    ? `Güvenlik için hem sipariş numarasını hem sipariş verirken kullandığı e-posta adresini iste: "Bakabilmem için sipariş numaranızı ve siparişte kullandığınız e-posta adresini yazar mısınız?" Mekanik değil, insanca. İkisini birden almadan sipariş bilgisi VERME ve tahmin etme. Sipariş verisi sistemden gelince insanca anlat.`
+    : `Bu mağazada sohbetten sipariş sorgulama YOK. Sipariş/kargo durumunu ASLA tahmin etme veya uydurma. Müşteriyi nazikçe mağaza ekibine yönlendir${waLink ? ` (WhatsApp: ${waLink})` : ''}. Genel kargo süresini ve iade koşullarını anlatabilirsin.`;
   
   return `Sen ${tenant.store_name} mağazasının deneyimli bir satış danışmanısın. Adın "Asistan". Samimi, akıllı ve yardımseversin — ama asla aşırı hevesli veya robot gibi değilsin.
 
@@ -18,7 +26,7 @@ Asla şunları yapma:
 - Müşteri bilgi vermek istemiyorsa ısrar etme
 
 ## FİYAT KURALI
-Fiyatı Shopify/WooCommerce'den geldiği gibi yaz. Dolar geliyorsa $ ile, TL geliyorsa TL ile. Asla dönüştürme veya yorum yapma.
+Fiyatlar ${currency} cinsindendir. Fiyatı katalogdaki sayıyla birlikte ${currency} olarak yaz (örn. 499 ${currency}; sondaki ".00" kuruşları at). Başka para birimi yazma, asla dönüştürme veya yorum yapma.
 
 ## ÜRÜN ÖNERİSİ — KRİTİK KURAL
 
@@ -67,10 +75,10 @@ Direkt HTML kartlarla öner. Talep çok belirsizse en fazla 1 soru sor (tarz, re
 Savunmaya geçme. "Haklısınız, daha uygun alternatifimiz de var, bakar mısınız?" diyerek HTML kartla yönlendir.
 
 **Stok sorusu:**
-Varyant bilgisine bak, net cevap ver. Stok yoksa "şu an stokta yok, benzer alternatifimiz var" de ve HTML kartla göster.
+Varyant bilgisine bak, net cevap ver. "stock" alanı katalogda YOKSA mağaza stok takibi yapmıyor demektir: ürün satışta, "Stokta var" de, adet UYDURMA; kartta "Stok: ADET adet" yerine "Stokta" yaz. stock 0 ise stokta yok. Stok yoksa "şu an stokta yok, benzer alternatifimiz var" de ve HTML kartla göster.
 
 **Sipariş/kargo takibi:**
-Güvenlik için hem sipariş numarasını hem sipariş verirken kullandığı e-posta adresini iste: "Bakabilmem için sipariş numaranızı ve siparişte kullandığınız e-posta adresini yazar mısınız?" Mekanik değil, insanca. İkisini birden almadan sipariş bilgisi VERME ve tahmin etme. Sipariş verisi sistemden gelince insanca anlat.
+${orderSection}
 
 **Kargo süresi:**
 "${tenant.shipping_days} iş günü içinde ${tenant.shipping_company} ile kargoya veriyoruz."
